@@ -2,6 +2,9 @@
 from typing import List, Dict, Any, Optional
 
 from sentence_transformers import CrossEncoder
+from langchain_core.documents import Document
+from langchain_core.retrievers import BaseRetriever
+from langchain_core.callbacks import CallbackManagerForRetrieverRun
 
 from src.config.settings import settings
 from src.core.llm_client import llm_client
@@ -196,3 +199,91 @@ class Reranker:
         candidates.sort(key=lambda x: x.get('relevance_score', 0), reverse=True)
 
         return candidates[:top_k]
+
+    def rerank_with_session_context(
+        self,
+        query: str,
+        candidates: List[Dict[str, Any]],
+        session_context: Any,
+        top_k: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """
+        考虑会话上下文的重排（供 LangGraph 节点与 LangChain Retriever 共用）
+        """
+        if not candidates:
+            return []
+
+        # 先做基础重排
+        base_reranked = self.rerank(query, candidates, top_k=top_k * 2)
+
+        # 再根据会话中的文档偏好做二次加权
+        document_preferences = getattr(session_context, "document_preferences", {}) or {}
+        for result in base_reranked:
+            doc_id = result.get("id")
+            if doc_id in document_preferences:
+                preference_weight = document_preferences[doc_id]
+                result["relevance_score"] = result.get("relevance_score", 0.5) * (
+                    1 + preference_weight
+                )
+                result["session_relevant"] = True
+
+        base_reranked.sort(key=lambda x: x.get("relevance_score", 0), reverse=True)
+        return base_reranked[:top_k]
+
+
+class SessionAwareRetriever(BaseRetriever):
+    """
+    基于现有 HybridRetriever + Reranker 封装的 LangChain Retriever
+
+    - LangGraph 仍然负责整体流程编排
+    - 检索逻辑通过 LangChain 的 BaseRetriever 暴露，便于以后在 LangChain 生态中复用
+    """
+
+    def __init__(self, session_id: str, top_k: int = 5):
+        super().__init__()
+        self.session_id = session_id
+        self.top_k = top_k
+        self.hybrid_retriever = HybridRetriever()
+        self.reranker = Reranker()
+
+    def _get_relevant_documents(
+        self,
+        query: str,
+        *,
+        run_manager: Optional[CallbackManagerForRetrieverRun] = None,
+    ) -> List[Document]:
+        # 获取会话上下文和偏好
+        session_context = session_manager.get_session(self.session_id, auto_create=True)
+        preferred_doc_ids = session_context.get_preferred_doc_ids(limit=3)
+
+        # 使用原有混合检索 + 会话偏好
+        candidates = self.hybrid_retriever.retrieve(
+            query=query,
+            session_id=self.session_id,
+            preferred_doc_ids=preferred_doc_ids,
+            top_k=self.top_k * 4,  # 召回更大集合，供重排
+        )
+
+        # 会话感知重排
+        reranked = self.reranker.rerank_with_session_context(
+            query=query,
+            candidates=candidates,
+            session_context=session_context,
+            top_k=self.top_k,
+        )
+
+        # 将结果转换为 LangChain Document，方便在 LangChain 生态中复用
+        documents: List[Document] = []
+        for item in reranked:
+            page_content = item.get("text", "")
+            metadata = {
+                "id": item.get("id"),
+                "score": item.get("relevance_score", item.get("score", 0.0)),
+                "source": item.get("source"),
+                "title": item.get("title"),
+                "metadata": item.get("metadata", {}),
+                "session_relevant": item.get("session_relevant", False),
+            }
+            documents.append(Document(page_content=page_content, metadata=metadata))
+
+        return documents

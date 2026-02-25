@@ -1,7 +1,9 @@
 # file: src/graph/nodes.py - 增强版
 from typing import Dict, Any, List
 
-from src.core.advanced_retriever import HybridRetriever, Reranker
+from langchain_core.runnables import RunnableLambda
+
+from src.core.advanced_retriever import HybridRetriever, Reranker, SessionAwareRetriever
 from src.core.context import RequestContextAware
 from src.core.llm_client import llm_client
 from src.core.session import session_manager
@@ -115,18 +117,25 @@ class SessionEnhancedRetrievalNode(BaseNode):
             # 4. 获取偏好文档
             preferred_doc_ids = session_context.get_preferred_doc_ids(limit=3)
 
-            # 5. 执行混合检索（考虑会话偏好）
-            candidates = self.hybrid_retriever.retrieve(
-                query=enhanced_query,
-                session_id=session_id,
-                preferred_doc_ids=preferred_doc_ids,
-                top_k=20  # 召回更多结果用于重排
-            )
+            # 5. 通过 LangChain Retriever 执行混合检索（结合 LangGraph + LangChain）
+            lc_retriever = SessionAwareRetriever(session_id=session_id, top_k=5)
+            lc_documents = lc_retriever.get_relevant_documents(enhanced_query)
 
-            # 6. 重排（考虑会话相关性）
-            reranked_results = self._rerank_with_session_context(
-                enhanced_query, candidates, session_context, top_k=5
-            )
+            # 将 LangChain Document 转回内部使用的 dict 结构，保持原有逻辑兼容
+            reranked_results = []
+            for doc in lc_documents:
+                meta = doc.metadata or {}
+                reranked_results.append(
+                    {
+                        "id": meta.get("id"),
+                        "text": doc.page_content,
+                        "title": meta.get("title", ""),
+                        "source": meta.get("source", ""),
+                        "metadata": meta.get("metadata", {}),
+                        "relevance_score": meta.get("score", 0.0),
+                        "session_relevant": meta.get("session_relevant", False),
+                    }
+                )
 
             # 7. 更新文档偏好
             for result in reranked_results:
@@ -167,29 +176,6 @@ class SessionEnhancedRetrievalNode(BaseNode):
             logger.error(f"会话增强检索失败: {e}")
             # 降级到基础检索
             return await self._fallback_retrieval(user_input, session_id)
-
-    def _rerank_with_session_context(self, query: str, candidates: List[Dict],
-                                     session_context: Any, top_k: int = 5) -> List[Dict]:
-        """考虑会话上下文的重排"""
-        if not candidates:
-            return []
-
-        # 基础重排
-        reranked = self.reranker.rerank(query, candidates, top_k=top_k * 2)
-
-        # 应用会话偏好
-        for result in reranked:
-            doc_id = result.get("id")
-            if doc_id in session_context.document_preferences:
-                # 提升偏好文档的分数
-                preference_weight = session_context.document_preferences[doc_id]
-                result["relevance_score"] = result.get("relevance_score", 0.5) * (1 + preference_weight)
-                result["session_relevant"] = True
-
-        # 重新排序
-        reranked.sort(key=lambda x: x.get("relevance_score", 0), reverse=True)
-
-        return reranked[:top_k]
 
     def _build_enhanced_context(self, documents: List[Dict], relevant_facts: List[str],
                                 session_context: Any) -> str:
@@ -239,6 +225,18 @@ class SessionEnhancedRetrievalNode(BaseNode):
 class GenerateResponseNode(BaseNode):
     """生成响应节点（会话增强版）"""
 
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # 使用 LangChain Runnable 封装大模型调用，便于后续在 LangChain 生态中复用
+        async def _llm_call(inputs: Dict[str, Any]) -> Dict[str, Any]:
+            return await llm_client.async_chat_completion(
+                messages=inputs["messages"],
+                temperature=inputs["temperature"],
+                max_tokens=inputs["max_tokens"],
+            )
+
+        self.llm_runnable = RunnableLambda(_llm_call)
+
     async def __call__(self, state: AgentState) -> Dict[str, Any]:
         user_input = state["user_input"]
         chat_history = state["chat_history"]
@@ -277,11 +275,15 @@ class GenerateResponseNode(BaseNode):
 
         messages.append({"role": "user", "content": user_input})
 
-        # 调用大模型
-        response = await llm_client.async_chat_completion(
-            messages=messages,
-            temperature=self._get_temperature(session_context),
-            max_tokens=self._get_max_tokens(session_context)
+        # 调用大模型（通过 LangChain Runnable 封装，不改变原有行为）
+        temperature = self._get_temperature(session_context)
+        max_tokens = self._get_max_tokens(session_context)
+        response = await self.llm_runnable.ainvoke(
+            {
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
         )
 
         # 提取可能的重要事实
@@ -420,6 +422,17 @@ class GenerateResponseNode(BaseNode):
 class DirectResponseNode(BaseNode):
     """直接响应节点（会话感知版）"""
 
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        async def _llm_call(inputs: Dict[str, Any]) -> Dict[str, Any]:
+            return await llm_client.async_chat_completion(
+                messages=inputs["messages"],
+                temperature=inputs["temperature"],
+                max_tokens=inputs["max_tokens"],
+            )
+
+        self.llm_runnable = RunnableLambda(_llm_call)
+
     async def __call__(self, state: AgentState) -> Dict[str, Any]:
         logger.info("直接响应（会话感知）")
 
@@ -442,11 +455,13 @@ class DirectResponseNode(BaseNode):
 
         messages.append({"role": "user", "content": user_input})
 
-        # 调用大模型
-        response = await llm_client.async_chat_completion(
-            messages=messages,
-            temperature=0.7,
-            max_tokens=500
+        # 调用大模型（通过 LangChain Runnable）
+        response = await self.llm_runnable.ainvoke(
+            {
+                "messages": messages,
+                "temperature": 0.7,
+                "max_tokens": 500,
+            }
         )
 
         # 更新历史
