@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     log_level: str = os.getenv("LOG_LEVEL", "INFO")
     max_context_length: int = int(os.getenv("MAX_CONTEXT_LENGTH", "4000"))
 
+    # Langfuse 配置（可选）
+    langfuse_secret_key: str | None = os.getenv("LANGFUSE_SECRET_KEY")
+    langfuse_public_key: str | None = os.getenv("LANGFUSE_PUBLIC_KEY")
+    langfuse_base_url: str | None = os.getenv("LANGFUSE_BASE_URL")
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     # redis配置

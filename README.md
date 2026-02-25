@@ -61,6 +61,12 @@ LLM_MODEL_NAME=your-model-name
 
 # 日志配置
 LOG_LEVEL=INFO
+
+# Langfuse 配置（可选，用于链路追踪与观测）
+# 在 https://cloud.langfuse.com 或自建实例中获取
+LANGFUSE_SECRET_KEY=sk-lf-xxxx
+LANGFUSE_PUBLIC_KEY=pk-lf-xxxx
+LANGFUSE_BASE_URL=https://cloud.langfuse.com
 ```
 
 ### 启动服务
